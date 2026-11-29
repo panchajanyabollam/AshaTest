@@ -161,8 +161,11 @@ public class MainActivity extends Activity {
     }
 
     private void playTone() {
+        if (client == null) {
+            if (selected == null) { log("Select a device first."); return; }
+            client = new AshaClient(getApplicationContext(), selected, this::log);
+        }
         AshaClient c = client;
-        if (c == null) { log("Probe first."); return; }
         int v = volume;
         worker.execute(() -> {
             try { log("Playing tone at volume " + v + " ..."); c.playTestTone(5, v, 500); log("Tone finished."); }

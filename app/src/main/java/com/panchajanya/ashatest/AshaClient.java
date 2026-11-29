@@ -57,6 +57,9 @@ public class AshaClient extends BluetoothGattCallback {
     private BluetoothGattService asha;
     private BluetoothSocket socket;
     private volatile boolean streaming;
+    private volatile boolean connected;
+
+    public boolean isConnected() { return connected && gatt != null && asha != null; }
 
     public int psm = -1;
     public boolean isRight;
@@ -71,7 +74,9 @@ public class AshaClient extends BluetoothGattCallback {
     // ---------------- GATT callbacks -> event queue ----------------
 
     @Override public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
-        events.offer(new Event(newState == BluetoothProfile.STATE_CONNECTED ? "connected" : "disconnected", status, null));
+        connected = newState == BluetoothProfile.STATE_CONNECTED;
+        if (!connected) streaming = false;
+        events.offer(new Event(connected ? "connected" : "disconnected", status, null));
         if (newState != BluetoothProfile.STATE_CONNECTED) log.log("GATT disconnected (status " + status + ")");
     }
     @Override public void onServicesDiscovered(BluetoothGatt g, int status) { events.offer(new Event("services", status, null)); }
@@ -89,11 +94,17 @@ public class AshaClient extends BluetoothGattCallback {
         events.offer(new Event("descwrite", status, null));
     }
     @Override public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c, byte[] value) {
-        if (AUDIO_STATUS.equals(c.getUuid())) statusNotifications.offer(value);
+        onStatus(c, value);
     }
     @SuppressWarnings("deprecation")
     @Override public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
-        if (AUDIO_STATUS.equals(c.getUuid())) statusNotifications.offer(c.getValue());
+        onStatus(c, c.getValue());
+    }
+
+    private void onStatus(BluetoothGattCharacteristic c, byte[] value) {
+        if (!AUDIO_STATUS.equals(c.getUuid())) return;
+        log.log("AudioStatus notification: " + describeStatus(value));
+        statusNotifications.offer(value == null ? new byte[0] : value);
     }
     @Override public void onPhyUpdate(BluetoothGatt g, int txPhy, int rxPhy, int status) {
         log.log("PHY update: tx=" + txPhy + " rx=" + rxPhy + " status=" + status);
@@ -149,6 +160,7 @@ public class AshaClient extends BluetoothGattCallback {
         log.log("Audio channel PSM = " + psm);
 
         enableStatusNotifications();
+        securityWarmUp();
 
         boolean prio = gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
         log.log("Requested high connection priority: " + prio);
@@ -159,7 +171,11 @@ public class AshaClient extends BluetoothGattCallback {
 
     /** Plays a sine test tone for the given duration. volume: -128 (mute) .. MAX_VOLUME. */
     public void playTestTone(int seconds, int volume, double freqHz) throws IOException {
-        if (asha == null || psm < 0) throw new IOException("Run Probe first.");
+        if (!isConnected()) {
+            log.log("Not connected - reconnecting first.");
+            close();
+            connectAndProbe();
+        }
         volume = clampVolume(volume);
 
         openSocket();
@@ -169,9 +185,7 @@ public class AshaClient extends BluetoothGattCallback {
         statusNotifications.clear();
         // Start: opcode 1, codec 1 (G.722 16 kHz), audio type 3 (media), volume, other side state 0
         writeChar(AUDIO_CONTROL_POINT, new byte[]{1, 1, 3, (byte) volume, 0}, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-        byte[] st = waitStatus();
-        log.log("Start -> AudioStatus " + describeStatus(st));
-        if (st != null && st.length > 0 && st[0] != 0) throw new IOException("Hearing aid rejected Start");
+        log.log("Start written; streaming immediately (status is logged when it arrives).");
 
         G722Encoder enc = new G722Encoder();
         short[] pcm = new short[320];
@@ -185,13 +199,16 @@ public class AshaClient extends BluetoothGattCallback {
         int sent = 0;
         try {
             for (int f = 0; f < frames && streaming; f++) {
+                byte[] st = statusNotifications.poll();
+                if (st != null && st.length > 0 && st[0] != 0) { log.log("Hearing aid rejected stream."); break; }
                 for (int i = 0; i < 320; i++, phase++) {
                     double env = Math.min(1.0, Math.min(phase, (long) frames * 320 - phase) / 1600.0); // fade in/out
                     pcm[i] = (short) (amp * env * Math.sin(2 * Math.PI * freqHz * phase / 16000.0));
                 }
                 pkt[0] = (byte) seq;
                 enc.encode(pcm, 320, pkt, 1);
-                out.write(pkt);
+                try { out.write(pkt); }
+                catch (IOException e) { log.log("Write failed after " + sent + " packets: " + e.getMessage()); throw e; }
                 seq = (seq + 1) & 0xff;
                 sent++;
                 long due = t0 + (long) (f + 1) * 20_000_000L;
@@ -205,11 +222,12 @@ public class AshaClient extends BluetoothGattCallback {
             streaming = false;
             long ms = (System.nanoTime() - t0) / 1_000_000;
             log.log("Sent " + sent + " packets in " + ms + " ms (expected " + sent * 20 + " ms)");
-            try {
-                statusNotifications.clear();
-                writeChar(AUDIO_CONTROL_POINT, new byte[]{2}, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-                log.log("Stop -> AudioStatus " + describeStatus(waitStatus()));
-            } catch (IOException e) { log.log("Stop failed: " + e.getMessage()); }
+            if (isConnected()) {
+                try {
+                    writeChar(AUDIO_CONTROL_POINT, new byte[]{2}, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+                    log.log("Stop written.");
+                } catch (IOException e) { log.log("Stop failed: " + e.getMessage()); }
+            }
             closeSocket();
         }
     }
@@ -223,9 +241,39 @@ public class AshaClient extends BluetoothGattCallback {
 
     public void close() {
         streaming = false;
+        connected = false;
         closeSocket();
         if (gatt != null) { gatt.disconnect(); gatt.close(); gatt = null; }
+        asha = null;
     }
+
+    /**
+     * Reads every readable characteristic outside the ASHA service. If any of them
+     * requires encryption, Android encrypts the (already bonded) link automatically,
+     * which the hearing aid may need before it accepts audio.
+     */
+    private void securityWarmUp() {
+        int ok = 0, fail = 0;
+        for (BluetoothGattService svc : gatt.getServices()) {
+            if (ASHA_SERVICE.equals(svc.getUuid())) continue;
+            for (BluetoothGattCharacteristic c : svc.getCharacteristics()) {
+                if ((c.getProperties() & BluetoothGattCharacteristic.PROPERTY_READ) == 0) continue;
+                events.clear();
+                if (!gatt.readCharacteristic(c)) { fail++; continue; }
+                try {
+                    Event e = await("read");
+                    if (e.status == BluetoothGatt.GATT_SUCCESS) ok++;
+                    else { fail++; log.log("  read " + shortUuid(c.getUuid()) + " status " + e.status); }
+                } catch (IOException ex) {
+                    fail++; log.log("  read " + shortUuid(c.getUuid()) + ": " + ex.getMessage());
+                    if (!connected) return;
+                }
+            }
+        }
+        log.log("Security warm-up: " + ok + " reads ok, " + fail + " failed.");
+    }
+
+    private static String shortUuid(UUID u) { return u.toString().substring(0, 8); }
 
     // ---------------- Helpers ----------------
 
@@ -233,17 +281,11 @@ public class AshaClient extends BluetoothGattCallback {
 
     private void openSocket() throws IOException {
         log.log("Opening L2CAP audio channel (PSM " + psm + ") ...");
-        try {
-            socket = device.createL2capChannel(psm);
-            socket.connect();
-            log.log("L2CAP channel connected (encrypted).");
-        } catch (IOException e) {
-            log.log("Secure channel failed (" + e.getMessage() + "), trying insecure ...");
-            closeSocket();
-            socket = device.createInsecureL2capChannel(psm);
-            socket.connect();
-            log.log("L2CAP channel connected (insecure).");
-        }
+        // createL2capChannel() demands an authenticated (MITM) bond, which these aids
+        // don't have; link encryption, if any, comes from the bond via securityWarmUp().
+        socket = device.createInsecureL2capChannel(psm);
+        socket.connect();
+        log.log("L2CAP channel connected.");
     }
 
     private void closeSocket() {
@@ -302,11 +344,6 @@ public class AshaClient extends BluetoothGattCallback {
         if (!ok) throw new IOException("CCCD write refused");
         await("descwrite");
         log.log("AudioStatus notifications enabled.");
-    }
-
-    private byte[] waitStatus() {
-        try { return statusNotifications.poll(3, TimeUnit.SECONDS); }
-        catch (InterruptedException e) { return null; }
     }
 
     private static String describeStatus(byte[] v) {
